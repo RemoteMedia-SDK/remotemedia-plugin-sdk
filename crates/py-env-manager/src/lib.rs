@@ -612,12 +612,15 @@ pub struct PythonEnvConfig {
     /// multiprocess runner inside the venv can't `import remotemedia.*`
     /// and every node fails with `Node type '...' not registered`.
     /// Each entry is passed verbatim to the backend's install step, so
-    /// PEP 440 specs (`remotemedia-client==0.2.0`) and editable paths
-    /// (`-e /path/to/clients/python`) both work.
+    /// PEP 440 specs (`remotemedia-client==0.2.0`), editable paths
+    /// (`-e /path/to/clients/python`), and local wheel paths
+    /// (`/path/to/remotemedia_client-0.2.0-py3-none-any.whl`) all work.
     ///
-    /// Populated automatically by [`PythonEnvManager::new`] from the
-    /// `REMOTEMEDIA_PYTHON_SRC` env var when empty. Set explicitly to
-    /// override.
+    /// When empty, [`PythonEnvManager::new`] resolves it automatically, in
+    /// order: `REMOTEMEDIA_PYTHON_SRC` → in-tree `clients/python` discovery →
+    /// a `remotemedia-client` wheel shipped in a configured wheelhouse
+    /// (`find_links`, supplied by deployments) → a bare `remotemedia-client`
+    /// PyPI name as last resort. Set explicitly to override.
     #[serde(default)]
     pub base_deps: Vec<String>,
 
@@ -743,11 +746,26 @@ impl PythonEnvManager {
                     );
                 }
                 None => {
-                    config.base_deps = vec!["remotemedia-client".to_string()];
-                    tracing::info!(
-                        "Could not locate local remotemedia Python client. \
-                         Managed venvs will install 'remotemedia-client' from PyPI by default."
-                    );
+                    // Prefer a `remotemedia-client` wheel shipped in a
+                    // configured wheelhouse (`find_links`) over a bare PyPI
+                    // name. Deployments bundle the client wheel (built from
+                    // `@remotemedia-sdk/clients/python/`) so node venvs resolve
+                    // it offline; only when no wheelhouse carries the client do
+                    // we fall back to PyPI.
+                    if let Some(wheel) = find_links_client_wheel(&config.find_links) {
+                        config.base_deps = vec![wheel.to_string_lossy().into_owned()];
+                        tracing::info!(
+                            wheel = %wheel.display(),
+                            "No in-tree remotemedia client; using shipped client wheel from find-links"
+                        );
+                    } else {
+                        config.base_deps = vec!["remotemedia-client".to_string()];
+                        tracing::info!(
+                            "Could not locate local remotemedia Python client or a \
+                             shipped wheel; managed venvs will install 'remotemedia-client' \
+                             from PyPI by default."
+                        );
+                    }
                 }
             }
         }
@@ -854,6 +872,36 @@ impl PythonEnvManager {
     pub fn config(&self) -> &PythonEnvConfig {
         &self.config
     }
+}
+
+/// Find a `remotemedia-client` (or `remotemedia_client`) wheel among the
+/// configured find-links directories.
+///
+/// Deployments bundle the client wheel (built from
+/// `@remotemedia-sdk/clients/python/`) into the frozen wheelhouse that the
+/// runtime exposes via `find_links`. When no in-tree source is discoverable,
+/// preferring that wheel over a bare PyPI name keeps node venvs offline and
+/// version-pinned to the deployed bundle.
+fn find_links_client_wheel(find_links: &[PathBuf]) -> Option<PathBuf> {
+    for dir in find_links {
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("whl") {
+                continue;
+            }
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            // Wheel filename stem is `<name>-<version>`; the name part is the
+            // prefix up to the first `-`.
+            let name = stem.split('-').next().unwrap_or("");
+            if name.eq_ignore_ascii_case("remotemedia-client")
+                || name.eq_ignore_ascii_case("remotemedia_client")
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 /// Discover the in-tree `clients/python/` source if this crate is still
