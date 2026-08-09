@@ -362,7 +362,38 @@ impl Default for WhisperStreamingState {
 }
 
 impl WhisperStreamingState {
+    /// Reset per-utterance decode state while keeping the resampler /
+    /// downmixer continuous across the utterance boundary.
+    ///
+    /// Everything that describes "what has been said in this utterance" —
+    /// audio buffer, hypotheses, committed + unstable segments, emitted-text
+    /// dedupe, revision counter — is cleared, so the next utterance starts
+    /// from a clean slate and its first event is a fresh `partial` rather than
+    /// a `correction` that appears to extend the previous turn. The
+    /// `normalizer` is deliberately preserved: it holds rubato resampler state
+    /// and discarding it would click at every boundary.
+    fn begin_utterance(&mut self) {
+        self.audio.clear();
+        self.buffer_start_sample = 0;
+        self.total_samples = 0;
+        self.new_samples_since_decode = 0;
+        self.hypotheses.clear();
+        self.committed.clear();
+        self.unstable.clear();
+        self.committed_through_ms = 0;
+        self.revision = 0;
+        self.last_emitted_text = None;
+        self.finalized = false;
+    }
+
     /// Append normalized-or-not audio; auto downmixes/resamples to 16k mono.
+    ///
+    /// A finalized state is *reset* rather than rejected: `finalized` marks the
+    /// end of one utterance, not the end of the session. A VAD-gated pipeline
+    /// flushes on every `speech_end` and then keeps streaming the next
+    /// utterance down the same node, so erroring here permanently wedged the
+    /// node after the first utterance ("audio pushed after final flush") and
+    /// every subsequent turn was dropped.
     pub fn push_audio(
         &mut self,
         samples: &[f32],
@@ -370,9 +401,7 @@ impl WhisperStreamingState {
         channels: u32,
     ) -> Result<usize, Error> {
         if self.finalized {
-            return Err(invalid_input(
-                "audio pushed after final flush".to_string(),
-            ));
+            self.begin_utterance();
         }
         let normalized = self.normalizer.push(samples, sample_rate, channels)?;
         let count = normalized.len();
@@ -671,4 +700,76 @@ fn ms_to_samples(ms: u64) -> u64 {
 
 fn samples_to_ms(samples: u64) -> u64 {
     samples * 1000 / WHISPER_SAMPLE_RATE as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts() -> StreamingOptions {
+        WhisperConfig::default().streaming_options()
+    }
+
+    fn segment(text: &str, start_ms: u64, end_ms: u64) -> DecodedSegment {
+        DecodedSegment {
+            text: text.to_string(),
+            start_ms,
+            end_ms,
+        }
+    }
+
+    /// A VAD-gated pipeline flushes on every `speech_end` and then keeps
+    /// streaming the next utterance down the same node. `finalized` used to
+    /// make `push_audio` error for the rest of the session ("audio pushed
+    /// after final flush"), so every turn after the first was silently
+    /// dropped. Pushing after a final must transparently start a new
+    /// utterance instead.
+    #[test]
+    fn push_after_final_starts_a_new_utterance() {
+        let mut state = WhisperStreamingState::default();
+        let frame = vec![0.1f32; WHISPER_SAMPLE_RATE as usize];
+
+        state.push_audio(&frame, WHISPER_SAMPLE_RATE, 1).unwrap();
+        let first = state
+            .apply_hypothesis(vec![segment("hello world", 0, 1000)], 0, opts(), true)
+            .expect("final event for the first utterance");
+        assert_eq!(first.kind, "final");
+        assert_eq!(first.text, "hello world");
+
+        // Second utterance on the same node: this is the call that used to fail.
+        state
+            .push_audio(&frame, WHISPER_SAMPLE_RATE, 1)
+            .expect("push after a final flush must reset, not error");
+
+        let second = state
+            .apply_hypothesis(vec![segment("goodbye now", 0, 1000)], 0, opts(), true)
+            .expect("final event for the second utterance");
+        assert_eq!(second.kind, "final");
+        // Crucially the previous utterance's text is gone rather than being
+        // prepended as if the turn had continued.
+        assert_eq!(second.text, "goodbye now");
+    }
+
+    /// The reset must also clear the emitted-text dedupe and revision
+    /// counter, so a repeated phrase in a later utterance still emits (the
+    /// bench saw identical audio produce zero events on utterance 2) and the
+    /// new turn opens as a `partial` rather than a `correction`.
+    #[test]
+    fn repeated_phrase_in_a_later_utterance_still_emits() {
+        let mut state = WhisperStreamingState::default();
+        let frame = vec![0.1f32; WHISPER_SAMPLE_RATE as usize];
+
+        state.push_audio(&frame, WHISPER_SAMPLE_RATE, 1).unwrap();
+        let first = state
+            .apply_hypothesis(vec![segment("same words", 0, 1000)], 0, opts(), true)
+            .expect("final event for the first utterance");
+        assert_eq!(first.text, "same words");
+
+        state.push_audio(&frame, WHISPER_SAMPLE_RATE, 1).unwrap();
+        let second = state
+            .apply_hypothesis(vec![segment("same words", 0, 1000)], 0, opts(), true)
+            .expect("identical text in a new utterance must still emit");
+        assert_eq!(second.text, "same words");
+        assert_eq!(second.revision, 1, "revision restarts with the utterance");
+    }
 }
